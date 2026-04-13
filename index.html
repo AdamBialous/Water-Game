@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AquaAid Charity Run — Polished</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#000;font-family:-apple-system,Segoe UI;height:100%}
+canvas{display:block;touch-action:none;width:100vw;height:100vh}
+#overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;background:radial-gradient(circle,#0d47a1,#000);z-index:5;text-align:center;padding:clamp(16px,4vw,36px)}
+#overlay h1{margin:0 0 10px;font-size:clamp(28px,6.8vw,56px)}
+#overlay p{margin:0 0 18px;max-width:min(92vw,760px);font-size:clamp(16px,2.8vw,24px);line-height:1.35}
+button{padding:clamp(12px,2.6vw,16px) clamp(18px,4vw,30px);font-size:clamp(16px,2.8vw,20px);border:none;border-radius:14px;background:linear-gradient(45deg,#00c6ff,#0072ff);color:#fff;cursor:pointer;min-height:48px}
+#hud{position:absolute;top:calc(env(safe-area-inset-top,0px) + 10px);left:50%;transform:translateX(-50%);width:min(92vw,560px);padding:clamp(10px,2.2vw,14px) clamp(12px,2.6vw,20px);color:#e9faff;display:flex;justify-content:center;align-items:center;font-size:clamp(15px,3.2vw,19px);font-weight:700;letter-spacing:.2px;text-align:center;background:linear-gradient(180deg,rgba(12,63,120,.62),rgba(0,38,77,.52));border:2px solid rgba(130,220,255,.75);border-radius:14px;box-shadow:0 0 0 1px rgba(255,255,255,.16) inset,0 8px 20px rgba(0,0,0,.28),0 0 18px rgba(79,195,247,.28);backdrop-filter:blur(2px);text-shadow:0 1px 2px rgba(0,0,0,.45);z-index:3}
+#perf{position:absolute;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 10px);max-width:min(92vw,420px);color:#dff7ff;background:rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.2);padding:6px 8px;border-radius:8px;font:clamp(11px,2.6vw,12px)/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;z-index:3;white-space:pre}
+#controls{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);transform:translateX(-50%);display:none;gap:12px;z-index:4}
+#controls button{min-width:84px;font-size:clamp(20px,5vw,26px);padding:10px 14px;border-radius:12px;background:linear-gradient(180deg,rgba(0,198,255,.92),rgba(0,114,255,.92));box-shadow:0 6px 20px rgba(0,0,0,.3)}
+@media (pointer:coarse), (max-width:900px){#controls{display:flex}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay">
+<h1>💧 AquaAid Charity Run</h1>
+<p>Collect clean water drops for the AquaAid Fund • Avoid plastic waste to keep your water clean</p>
+<button id="playBtn">Start Fundraiser Run</button>
+</div>
+<div id="hud"></div>
+<div id="perf"></div>
+<div id="controls" aria-label="Touch controls">
+<button id="leftBtn" aria-label="Move left">◀</button>
+<button id="rightBtn" aria-label="Move right">▶</button>
+</div>
+<script>
+const c=document.getElementById('c'),x=c.getContext('2d',{alpha:false,desynchronized:true});
+const overlayEl=document.getElementById('overlay');
+const hudEl=document.getElementById('hud');
+const perfEl=document.getElementById('perf');
+const leftBtn=document.getElementById('leftBtn');
+const rightBtn=document.getElementById('rightBtn');
+let vw=innerWidth,vh=innerHeight,dpr=Math.min(window.devicePixelRatio||1,1.5);
+const WATER=1,BOTTLE=0;
+const laneX=[0,0,0];
+const BOTTLE_ROT_STEPS=24;
+const TARGET_FPS=120;
+const TARGET_FRAME_MS=1000/TARGET_FPS;
+const MIN_FPS=110;
+const MIN_FRAME_MS=1000/MIN_FPS;
+const STRICT_FPS_FLOOR=120;
+const STRICT_FLOOR_GRACE_FRAMES=180;
+const STRICT_FLOOR_MIN_OK=118;
+const STEP_MS=TARGET_FRAME_MS;
+const QUALITY=[
+ {dpr:0.95,splash:8,maxFX:45,spawnMs:720,maxItems:16},
+ {dpr:0.8,splash:5,maxFX:30,spawnMs:780,maxItems:12},
+ {dpr:0.65,splash:0,maxFX:0,spawnMs:840,maxItems:9}
+];
+let qualityLevel=2;
+let frameEMA=TARGET_FRAME_MS;
+let adaptTick=0;
+let stableFastFrames=0;
+let stableSlowFrames=0;
+let fpsEMA=MIN_FPS;
+let perfTick=0;
+let showPerf=true;
+let emergencyMode=true;
+let strict120Mode=false;
+let strictFrameCount=0;
+let rafId=0;
+let accumulator=0;
+const itemPool=[];
+const fxPool=[];
+
+function currentQuality(){
+ return QUALITY[qualityLevel];
+}
+
+function setQuality(next){
+ const clamped=Math.max(0,Math.min(QUALITY.length-1,next));
+ if(clamped===qualityLevel) return;
+ qualityLevel=clamped;
+ resize();
+}
+
+function acquireItem(){
+ return itemPool.pop()||{lane:0,y:0,type:WATER,rotI:0};
+}
+
+function releaseItem(o){
+ itemPool.push(o);
+}
+
+function acquireFX(){
+ return fxPool.pop()||{x:0,y:0,vx:0,vy:0,life:0};
+}
+
+function releaseFX(p){
+ fxPool.push(p);
+}
+
+function resize(){
+ vw=innerWidth;
+ vh=innerHeight;
+ dpr=Math.min(window.devicePixelRatio||1,currentQuality().dpr);
+ c.width=Math.floor(vw*dpr);
+ c.height=Math.floor(vh*dpr);
+ c.style.width=vw+'px';
+ c.style.height=vh+'px';
+ x.setTransform(dpr,0,0,dpr,0,0);
+ x.imageSmoothingEnabled=true;
+ bgGradient=x.createLinearGradient(0,0,0,vh);
+ bgGradient.addColorStop(0,'#4fc3f7');
+ bgGradient.addColorStop(1,'#01579b');
+ bgLayer=document.createElement('canvas');
+ bgLayer.width=Math.max(1,Math.floor(vw));
+ bgLayer.height=Math.max(1,Math.floor(vh));
+ const bgx=bgLayer.getContext('2d');
+ const g=bgx.createLinearGradient(0,0,0,vh);
+ g.addColorStop(0,'#4fc3f7');
+ g.addColorStop(1,'#01579b');
+ bgx.fillStyle=g;
+ bgx.fillRect(0,0,vw,vh);
+ const sidePad=Math.max(40,Math.min(vw*0.28,160));
+ const laneGap=(vw-(sidePad*2))/(L-1);
+ laneX[0]=sidePad;
+ laneX[1]=sidePad+laneGap;
+ laneX[2]=sidePad+(laneGap*2);
+ if(P){
+  P.target=lx(P.lane);
+  P.x=P.target;
+  P.y=getPlayerY();
+ }
+}
+
+let P,items,FX,S,spd,run,best=+localStorage.best||0,lastSpawn,scores=JSON.parse(localStorage.scores||"[]");
+let bgGradient,lastFrame=0,lastHudScore=-1,lastHudBest=-1;
+let playerSprite,waterSprite,bottleSprite,bottleSprites;
+let bgLayer;
+const L=3,lx=i=>laneX[i];
+let spawnElapsed=0;
+
+function getPlayerY(){
+ return Math.min(vh-72,Math.max(vh*0.72,vh-130));
+}
+
+function moveLane(dir){
+ if(!P) return;
+ const next=Math.max(0,Math.min(L-1,P.lane+dir));
+ if(next!==P.lane){
+  P.lane=next;
+  P.target=lx(P.lane);
+ }
+}
+
+function makeSprite(w,h,draw){
+ const sprite=document.createElement('canvas');
+ sprite.width=w;
+ sprite.height=h;
+ const sctx=sprite.getContext('2d');
+ draw(sctx,w,h);
+ return sprite;
+}
+
+function buildSprites(){
+ playerSprite=makeSprite(72,72,(sctx,w,h)=>{
+  const px=w/2,py=h/2+2;
+  const grad=sctx.createRadialGradient(px,py-8,6,px,py,32);
+  grad.addColorStop(0,'#ffffff');
+  grad.addColorStop(0.3,'#90caf9');
+  grad.addColorStop(1,'#0288d1');
+  sctx.fillStyle=grad;
+  sctx.beginPath();
+  sctx.moveTo(px,py-28);
+  sctx.bezierCurveTo(px+22,py-10,px+18,py+18,px,py+28);
+  sctx.bezierCurveTo(px-18,py+18,px-22,py-10,px,py-28);
+  sctx.fill();
+  sctx.fillStyle='rgba(255,255,255,0.8)';
+  sctx.beginPath();
+  sctx.ellipse(px-6,py-12,6,10,0,0,Math.PI*2);
+  sctx.fill();
+ });
+
+ waterSprite=makeSprite(40,44,(sctx,w,h)=>{
+  sctx.translate(w/2,h/2);
+  sctx.fillStyle='#1e88e5';
+  sctx.beginPath();
+  sctx.moveTo(0,-16);
+  sctx.quadraticCurveTo(14,-2,0,18);
+  sctx.quadraticCurveTo(-14,-2,0,-16);
+  sctx.fill();
+  sctx.fillStyle='rgba(255,255,255,0.8)';
+  sctx.beginPath();
+  sctx.ellipse(-4,-6,4,6,0,0,Math.PI*2);
+  sctx.fill();
+  sctx.beginPath();
+  sctx.arc(-2,-10,2,0,Math.PI*2);
+  sctx.fill();
+ });
+
+ bottleSprite=makeSprite(36,56,(sctx,w,h)=>{
+  sctx.translate(w/2,h/2);
+  sctx.fillStyle='#9e9e9e';
+  sctx.fillRect(-12,-22,24,44);
+  sctx.fillStyle='#757575';
+  sctx.fillRect(-12,-8,24,12);
+  sctx.fillStyle='#bdbdbd';
+  sctx.fillRect(-6,-28,12,6);
+ });
+
+ bottleSprites=new Array(BOTTLE_ROT_STEPS);
+ for(let i=0;i<BOTTLE_ROT_STEPS;i++){
+  const angle=(Math.PI*2*i)/BOTTLE_ROT_STEPS;
+  bottleSprites[i]=makeSprite(72,72,(sctx,w,h)=>{
+   sctx.translate(w/2,h/2);
+   sctx.rotate(angle);
+   sctx.drawImage(bottleSprite,-18,-28);
+  });
+ }
+}
+
+resize();
+buildSprites();
+addEventListener('resize',resize);
+
+document.getElementById('playBtn').addEventListener('click',()=>{
+ // resume audio context for browsers
+ try{ if(typeof A!== 'undefined' && A.state==='suspended') A.resume(); }catch(e){}
+ start();
+});
+
+function start(){overlayEl.style.display='none';
+P={lane:1,x:lx(1),target:lx(1),y:getPlayerY()};
+items=[];FX=[];S=0;spd=5;run=true;lastSpawn=0;lastFrame=0;lastHudScore=-1;lastHudBest=-1;frameEMA=TARGET_FRAME_MS;adaptTick=0;spawnElapsed=0;stableFastFrames=0;stableSlowFrames=0;accumulator=0;fpsEMA=MIN_FPS;perfTick=0;emergencyMode=true;strictFrameCount=0;
+perfEl.style.display=showPerf?'block':'none';
+if(rafId) cancelAnimationFrame(rafId);
+loop();}
+
+function showStrict120Message(){
+ run=false;
+ if(rafId){
+  cancelAnimationFrame(rafId);
+  rafId=0;
+ }
+ overlayEl.innerHTML=`
+ <h1>120 FPS Required</h1>
+ <p>This device/browser is not sustaining ${STRICT_FPS_FLOOR} FPS.</p>
+ <p>Current: ${fpsEMA.toFixed(1)} FPS</p>
+ <p>Try enabling 120Hz display mode and closing other tabs.</p>
+ <button onclick='location.reload()'>Retry</button>`;
+ overlayEl.style.display='flex';
+}
+
+// splash particles
+function splash(x0,y0){
+ const q=currentQuality();
+ const maxFX=Math.max(16,q.maxFX);
+ const splashCount=Math.max(4,q.splash);
+ if(FX.length>=maxFX) return;
+ const burst=Math.min(splashCount,maxFX-FX.length);
+ for(let i=0;i<burst;i++){
+  const p=acquireFX();
+  p.x=x0; p.y=y0;
+  p.vx=(Math.random()-.5)*6;
+  p.vy=Math.random()*-5;
+  p.life=40;
+  FX.push(p);
+ }
+}
+
+// spawning system (guaranteed path)
+function spawnWave(){
+if(items.length>=currentQuality().maxItems) return;
+let safeLane=Math.floor(Math.random()*L);
+let safeSpawned=false;
+for(let i=0;i<L;i++){
+ if(Math.random()<0.6){
+   if(items.length>=currentQuality().maxItems) break;
+   if(i===safeLane){
+     const water=acquireItem();
+     water.lane=i;
+     water.y=-50;
+     water.type=WATER;
+     water.rotI=0;
+     items.push(water);
+     safeSpawned=true;
+   } else {
+     const bottle=acquireItem();
+     bottle.lane=i;
+     bottle.y=-50;
+     bottle.type=BOTTLE;
+     bottle.rotI=(Math.random()*BOTTLE_ROT_STEPS)|0;
+     items.push(bottle);
+   }
+ }
+}
+if(!safeSpawned){
+ if(items.length>=currentQuality().maxItems) return;
+ const water=acquireItem();
+ water.lane=safeLane;
+ water.y=-50;
+ water.type=WATER;
+ water.rotI=0;
+ items.push(water);
+}
+}
+
+function updateGame(stepMs){
+const dt=Math.min(2,stepMs/16.67);
+
+spd+=.0015*dt;
+P.x += (P.target-P.x)*0.3;
+
+spawnElapsed+=stepMs;
+while(spawnElapsed>=currentQuality().spawnMs){
+ spawnElapsed-=currentQuality().spawnMs;
+ spawnWave();
+}
+
+for(let i=items.length-1;i>=0;i--){let o=items[i];o.y+=spd*dt;
+if(o.lane===P.lane && Math.abs(o.y-P.y)<35){
+ if(o.type===WATER){
+  S+=10;
+  splash(lx(o.lane),o.y);
+ } else {
+  end();
+  return;
+ }
+ const removed=items[i];
+ items[i]=items[items.length-1];
+ items.pop();
+ releaseItem(removed);
+ continue;
+}
+
+if(o.y>vh+50){
+ const removed=items[i];
+ items[i]=items[items.length-1];
+ items.pop();
+ releaseItem(removed);
+}
+}
+
+for(let i=FX.length-1;i>=0;i--){let p=FX[i];
+ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=0.2*dt; p.life-=dt;
+ if(p.life<=0){
+  const removed=FX[i];
+  FX[i]=FX[FX.length-1];
+  FX.pop();
+  releaseFX(removed);
+ }
+}
+}
+
+function renderGame(){
+x.drawImage(bgLayer,0,0);
+x.drawImage(playerSprite,P.x-36,P.y-34);
+
+for(let i=items.length-1;i>=0;i--){
+ let o=items[i];
+ let ox=lx(o.lane);
+ if(o.type===WATER) x.drawImage(waterSprite,ox-20,o.y-22);
+ else x.drawImage(bottleSprites[o.rotI],ox-36,o.y-36);
+}
+
+x.fillStyle='#29b6f6';
+for(let i=FX.length-1;i>=0;i--) x.fillRect(FX[i].x,FX[i].y,3,3);
+
+if(S!==lastHudScore||best!==lastHudBest){
+ hudEl.textContent=`Liters Funded: ${S} | Best Campaign: ${best}`;
+ lastHudScore=S;
+ lastHudBest=best;
+}
+}
+
+function loop(t){if(!run)return;rafId=requestAnimationFrame(loop);
+
+if(!lastFrame){
+ lastFrame=t;
+ renderGame();
+ return;
+}
+
+let frameMs=t-lastFrame;
+if(frameMs>100) frameMs=100;
+if(frameMs<0.1) frameMs=0.1;
+lastFrame=t;
+frameEMA=(frameEMA*0.92)+(frameMs*0.08);
+fpsEMA=(fpsEMA*0.9)+(1000/frameMs)*0.1;
+if(strict120Mode){
+ strictFrameCount++;
+ if(strictFrameCount>STRICT_FLOOR_GRACE_FRAMES && fpsEMA<STRICT_FLOOR_MIN_OK){
+  showStrict120Message();
+  return;
+ }
+}
+
+if(frameEMA>MIN_FRAME_MS*1.05){
+ stableSlowFrames++;
+ stableFastFrames=0;
+}else if(frameEMA<MIN_FRAME_MS*0.9){
+ stableFastFrames++;
+ stableSlowFrames=0;
+}else{
+ stableFastFrames=0;
+ stableSlowFrames=0;
+}
+
+if(frameEMA>18){
+ emergencyMode=true;
+ if(qualityLevel<QUALITY.length-1) setQuality(QUALITY.length-1);
+}
+if(frameEMA<12 && fpsEMA>100){
+ emergencyMode=false;
+}
+
+if(frameEMA>14 && qualityLevel<QUALITY.length-1){
+ setQuality(QUALITY.length-1);
+ stableSlowFrames=0;
+}
+
+if((++adaptTick%10)===0){
+ if(stableSlowFrames>=30 && qualityLevel<QUALITY.length-1){
+  setQuality(qualityLevel+1);
+  stableSlowFrames=0;
+ }
+ if(stableFastFrames>=500 && qualityLevel>0){
+  setQuality(qualityLevel-1);
+  stableFastFrames=0;
+ }
+}
+
+accumulator+=frameMs;
+let steps=0;
+while(accumulator>=STEP_MS && steps<5){
+ updateGame(STEP_MS);
+ accumulator-=STEP_MS;
+ steps++;
+ if(!run) return;
+}
+
+renderGame();
+
+if(showPerf && (++perfTick%8)===0){
+ const q=currentQuality();
+ perfEl.textContent=
+  'FPS '+fpsEMA.toFixed(1)+' | frame '+frameEMA.toFixed(2)+'ms\n'+
+  'Q'+(qualityLevel+1)+' dpr '+dpr.toFixed(2)+' | items '+items.length+'/'+q.maxItems+' | fx '+FX.length+'/'+q.maxFX+' | '+(emergencyMode?'EMERGENCY':'NORMAL')+' | strict120 '+(strict120Mode?'ON':'OFF');
+}
+}
+
+function end(){
+ run=false;
+ if(rafId){
+  cancelAnimationFrame(rafId);
+  rafId=0;
+ }
+ best=Math.max(best,S);
+ localStorage.best=best;
+ 
+ // save score history
+ scores.push(S);
+ scores.sort((a,b)=>b-a);
+ scores=scores.slice(0,5);
+ localStorage.scores=JSON.stringify(scores);
+ 
+ let scoreList=scores.map((s,i)=>`<p>#${i+1}: ${s}</p>`).join('');
+ 
+ let o=overlayEl;
+ o.innerHTML=`
+ <h1>Fundraiser Round Complete</h1>
+ <p>Liters Funded This Run: ${S}</p>
+ <p>Best Campaign Total: ${best}</p>
+ <h3>Top Charity Runs</h3>
+ ${scoreList}
+ <button onclick='location.reload()'>Run Another Campaign</button>`;
+ o.style.display='flex';
+}
+
+// controls
+addEventListener('keydown',e=>{
+ if(!P)return;
+ if(e.key==='ArrowLeft') moveLane(-1);
+ if(e.key==='ArrowRight') moveLane(1);
+ if(e.key==='p'||e.key==='P'){
+  showPerf=!showPerf;
+  perfEl.style.display=showPerf?'block':'none';
+ }
+ if(e.key==='o'||e.key==='O') emergencyMode=!emergencyMode;
+ if(e.key==='i'||e.key==='I'){
+  strict120Mode=!strict120Mode;
+  strictFrameCount=0;
+ }
+});
+
+c.addEventListener('touchstart',e=>{
+ if(!P)return;
+ let X=e.touches[0].clientX;
+ if(X<vw*0.4) moveLane(-1);
+ else if(X>vw*0.6) moveLane(1);
+},{passive:true});
+
+leftBtn.addEventListener('click',()=>moveLane(-1));
+rightBtn.addEventListener('click',()=>moveLane(1));
+
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){
+  if(rafId){
+   cancelAnimationFrame(rafId);
+   rafId=0;
+  }
+  return;
+ }
+ if(run && !rafId){
+  lastFrame=0;
+  loop();
+ }
+});
+</script>
+</body>
+</html>
